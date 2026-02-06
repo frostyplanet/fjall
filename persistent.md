@@ -274,3 +274,26 @@ impl Ord for InternalKey {
 *   插入一个 `InternalKey`，其 `ValueType` 为 `Tombstone`。
 *   在读取时，如果最新版本是墓碑，则返回 `None`（表示 Key 不存在）。
 *   墓碑本身也是有版本的，受 GC 水位线控制。
+
+## 多源数据合并与区间堆 (Merger & IntervalHeap)
+
+LSM-tree 的核心挑战之一是如何高效地合并来自多个不同来源（Memtable、L0 SSTable、或不同层级的 Run）的有序列流。Fjall 通过 `lsm-tree` crate 中的 `Merger` 结构实现了这一功能。
+
+### 1. 技术选型：为什么选择 IntervalHeap？
+`Merger` 内部使用了外部 crate [`interval-heap`](https://crates.io/crates/interval-heap)。 
+- **传统二叉堆 (BinaryHeap)**: 通常只支持从一端（最大或最小）高效提取数据。
+- **区间堆 (IntervalHeap)**: 可以在 $O(1)$ 时间内同时获取**极大值**和**极小值**，并能以 $O(\log n)$ 的复杂度弹出它们。
+
+### 2. 核心价值：双端迭代 (Double-Ended Iterator)
+这是 Fjall 支持高性能双向扫描的关键。
+- **正向扫描 (`next`)**: `Merger` 从区间堆中弹出当前所有子流中最小的条目。
+- **反向扫描 (`next_back`)**: `Merger` 从区间堆中弹出当前所有子流中最大的条目。
+由于 `IntervalHeap` 能同时管理两端极值，合并后的迭代器可以无缝地支持 `DoubleEndedIterator` 接口，而不会因为切换扫描方向而导致性能大幅下降。
+
+### 3. 应用场景
+`Merger` 构成了 `lsm-tree` 几乎所有数据流动的基础：
+- **范围查询 (`TreeIter`)**: 合并活跃 Memtable、所有密封 Memtable 及所有磁盘 SSTable 的数据流。
+- **刷写 (Flush)**: 合并多个密封的 Memtable 写入 L0。
+- **压缩 (Compaction)**: 合并选中的多个 SSTable 并根据 GC 水位线过滤，生成新的 SSTable。
+
+通过这种设计，Fjall 确保了无论数据源多么分散，最终呈现给用户的都是一个高度一致且支持双向操作的有序视图。
