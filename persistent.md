@@ -1,4 +1,4 @@
-# Fjall Memtable 与原子批处理（Atomic Batch）设计
+# 持久化机制分析
 
 ## 概述
 Fjall 通过利用共享的预写日志（Write-Ahead Log, WAL/Journal）和全局序列号系统，实现了跨多个 keyspace（Tree/Deep Column Family）的原子批写入能力。这确保了一批操作要么完全持久化可见，要么完全不生效，严格遵守 ACID 属性（原子性、一致性、隔离性、持久性）。
@@ -21,7 +21,10 @@ Fjall 通过利用共享的预写日志（Write-Ahead Log, WAL/Journal）和全�
 
 ## 原子批提交流程 (Atomic Batch Commit Flow)
 
-`WriteBatch::commit` 过程通过以下步骤确保原子性：
+`WriteBatch::commit` 过程通过以下步骤确保原子性，严格遵循 **WAL First** 原则。
+> 参考代码位置: `src/batch/mod.rs` 中的 `WriteBatch::commit` 方法。
+
+**NOTE**: 这里的缺点是一把大锁，假如配置了 SyncAll 模式，为了保证 seqNo 连续, 在 journal 写入 & memtable插入之前，其他写入并发受阻。 这里实现并不如 rocksdb。即使 配置了 PersistMode::Buffer模式, journal 的锁也会包含跳表的锁，所以跳表的无锁设计没什么意义。
 
 1.  **获取写入锁 (Acquire Writer Lock)**:
     - 线程获取 `JournalWriter` 的互斥锁。这将所有写入批次序列化到 WAL，建立严格的顺序。
@@ -32,10 +35,10 @@ Fjall 通过利用共享的预写日志（Write-Ahead Log, WAL/Journal）和全�
 
 3.  **写入 WAL (Write to WAL)**:
     - **Header**: 写入 `BatchStart(ItemCount, SeqNo)`。
-    - **Body**: 遍历批次中的所有条目，以 `MarkerItem(KeyspaceId, Key, Value, Type)` 形式写入。
+    - **Body**: 遍历批次中的所有条目，写入 `Entry::Item`。
     - **Footer**: 写入 `BatchEnd(Checksum)`。
-    - **持久化 (可选)**: 如果请求了持久性 (`SyncAll` 或 `SyncData`)，则对文件调用 `fsync`。
-    - *原子性保证*: 如果在写入 `BatchEnd` 之前发生崩溃，恢复过程将丢弃不完整的批次（缺少页脚）。
+    - **持久化**: 根据 `durability` 选项（如 `SyncAll`），调用 `fsync` 确保数据落盘。
+    - **关键点**: 此时数据尚未进入 Memtable。如果此时崩溃，Journal 中已存在完整记录，重启时可恢复；如果在 `BatchEnd` 前崩溃，记录不完整，重启时会被截断丢弃。
 
 4.  **应用到 Memtables (Apply to Memtables)**:
     - 再次遍历批次条目。
